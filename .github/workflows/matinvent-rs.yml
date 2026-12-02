@@ -1,0 +1,49 @@
+name: matinvent-rs
+
+on:
+  push:
+    paths: ["matinvent-rs/**", "memory/**", "tests/**", "pipeline/filters/**", ".github/workflows/matinvent-rs.yml"]
+  pull_request:
+    paths: ["matinvent-rs/**", "memory/**", "tests/**", "pipeline/filters/**", ".github/workflows/matinvent-rs.yml"]
+
+jobs:
+  test:
+    strategy:
+      fail-fast: false
+      matrix:
+        include:
+          # MatInvent's own environment: Python 3.10, NumPy 1.x (mattersim and
+          # MatterGen pin numpy<2).
+          - {os: ubuntu-latest, python: "3.10", deps: '"numpy<2" "pandas<3"'}
+          # A current NumPy 2 environment.
+          - {os: ubuntu-latest, python: "3.12", deps: '"numpy>=2,<2.2" pandas'}
+          # arm64 + Apple Accelerate: the tests demand bitwise agreement only
+          # where the BLAS model is exact (see REFERENCE_PLATFORM in
+          # matinvent-rs/tests/test_consistency.py) and otherwise check the
+          # tolerance contract.
+          - {os: macos-latest, python: "3.12", deps: '"numpy>=2,<2.2" pandas'}
+    runs-on: ${{ matrix.os }}
+    steps:
+      - uses: actions/checkout@v4
+      - uses: dtolnay/rust-toolchain@stable
+        with:
+          components: rustfmt
+      - uses: actions/setup-python@v5
+        with:
+          python-version: ${{ matrix.python }}
+      - name: Rust formatting and unit tests
+        working-directory: matinvent-rs
+        run: |
+          cargo fmt --check
+          cargo test --release
+      - name: Install Python deps and build extension
+        run: |
+          python -m venv .venv
+          source .venv/bin/activate
+          pip install "maturin>=1.5,<2" pytest "pymatgen==2024.10.29" "smact==3.1.0" ${{ matrix.deps }}
+          cd matinvent-rs && maturin develop --release
+      - name: Consistency tests vs Python reference
+        run: |
+          source .venv/bin/activate
+          python -c "import numpy, matinvent_rs; print(numpy.__version__, matinvent_rs.blas_profile())"
+          pytest -q --rootdir=. matinvent-rs/tests tests
