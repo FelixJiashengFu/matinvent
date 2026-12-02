@@ -110,3 +110,6 @@ Local
 
 # VS Code
 .vscode/
+
+# local virtual environments (uv)
+.venv/

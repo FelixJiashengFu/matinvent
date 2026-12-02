@@ -92,8 +92,12 @@ class LongTimeMem:
         penalty_idx = []
         tol_n = 0
         buff_n = 0
+        # The memory does not change inside this loop, so count occurrences
+        # once instead of re-running value_counts() for every sample
+        # (O(B*M) -> O(B+M); results are identical).
+        occ_counts = self.memory[key].value_counts()
         for i, v in enumerate(values):
-            occ = self.memory[key].value_counts().get(v, 0)
+            occ = occ_counts.get(v, 0)
             if occ <= tol:
                 new_rewards.append(rewards[i])
             elif occ > tol and occ < buff:
@@ -161,8 +165,24 @@ class LongTimeMem:
     def save(self, save_path: str):
         df = self.memory.copy()
         strucs = df["struc"].values
-        cif_list = [s.to(fmt="cif") for s in strucs]
-        df["cif"] = cif_list
+        # The memory only grows (see extend), so the CIF strings of rows that
+        # were serialised in an earlier step are reused instead of
+        # re-serialising the whole history every RL step (O(T^2) -> O(T)).
+        # Entries are keyed by object identity, so a replaced, reordered or
+        # filtered memory falls back to serialising the rows that changed.
+        # Precondition: stored Structures are records and are not mutated in
+        # place after extend() (nothing in MatInvent does; rewards are computed
+        # before extend and the replay buffer only reads them). A mutated
+        # object would keep its old CIF string here.
+        cache = getattr(self, "_cif_cache", None)
+        if cache is None:
+            cache = self._cif_cache = []
+        keep = 0
+        while keep < min(len(cache), len(strucs)) and cache[keep][0] is strucs[keep]:
+            keep += 1
+        del cache[keep:]
+        cache.extend((st, st.to(fmt="cif")) for st in strucs[keep:])
+        df["cif"] = [cif for _, cif in cache]
         df.to_csv(save_path, index=False, quoting=1)
 
     def __len__(self) -> int:

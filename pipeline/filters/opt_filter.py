@@ -1,5 +1,8 @@
 import io
+import os
 import contextlib
+import importlib.metadata
+import warnings
 import multiprocessing as mp
 from typing import List, Literal
 import numpy as np
@@ -47,13 +50,74 @@ def parallel_run(func, args_list, num_workers: int = None):
     return results
 
 
+_RUST_OFF = ("0", "false", "no", "off")
+_rust_state = None  # None: not probed yet; else (usable: bool, reason: str)
+
+
+def _probe_rust():
+    """Is matinvent-rs installed and built against the installed SMACT
+    (its element table is a snapshot of one SMACT version)?"""
+    try:
+        import matinvent_rs
+    except ImportError:
+        return False, ""
+    try:
+        smact_version = importlib.metadata.version("smact")
+    except importlib.metadata.PackageNotFoundError:
+        smact_version = None
+    if smact_version != matinvent_rs.SMACT_DATA_VERSION:
+        return False, (
+            f"matinvent_rs was generated from SMACT {matinvent_rs.SMACT_DATA_VERSION} "
+            f"but SMACT {smact_version} is installed; using the Python filters."
+        )
+    return True, ""
+
+
+def _rust_available() -> bool:
+    """matinvent-rs is usable and not disabled. MATINVENT_RS is read on every
+    call; the import and version probe run once per process."""
+    global _rust_state
+    if os.environ.get("MATINVENT_RS", "1").lower() in _RUST_OFF:
+        return False
+    if _rust_state is None:
+        _rust_state = _probe_rust()  # cache before warning, so -W error cannot re-trigger
+        if _rust_state[1]:
+            warnings.warn(_rust_state[1], RuntimeWarning, stacklevel=3)
+    return _rust_state[0]
+
+
+def _use_rust(structures) -> bool:
+    """Use the Rust kernels only where they reproduce the Python path:
+    non-empty batch of ordered, fully periodic structures."""
+    if len(structures) == 0 or not _rust_available():
+        return False
+    import matinvent_rs
+
+    return all(matinvent_rs.supports(s) for s in structures)
+
+
+# Probe at import, outside OptFilter's stderr redirect, so a version-mismatch
+# warning is shown once where the user can see it.
+try:
+    _rust_available()
+except Warning:  # e.g. python -W error: the decision is cached, keep importing
+    pass
+
+
 def invalid_filter(sample_data, sample_struc, return_mask=False):
-    valid_comp = parallel_run(structure_validity, sample_struc)
-    valid_struc = parallel_run(is_smact_valid, sample_struc)
-    valid_cell = [
-        max(list(s.lattice.abc)) < 25 for s in sample_struc
-    ]
-    mask = np.array(valid_comp) & np.array(valid_struc) & np.array(valid_cell)
+    if _use_rust(sample_struc):
+        # Same mask as the Python path below (tested element-for-element in
+        # matinvent-rs/tests), without spawning two process pools per call.
+        import matinvent_rs
+
+        mask = matinvent_rs.invalid_filter_mask_from_structures(sample_struc)
+    else:
+        valid_comp = parallel_run(structure_validity, sample_struc)
+        valid_struc = parallel_run(is_smact_valid, sample_struc)
+        valid_cell = [
+            max(list(s.lattice.abc)) < 25 for s in sample_struc
+        ]
+        mask = np.array(valid_comp) & np.array(valid_struc) & np.array(valid_cell)
     filtered_data = [x for x, m in zip(sample_data, mask) if m]
     filtered_struc = [x for x, m in zip(sample_struc, mask) if m]
 
@@ -176,9 +240,17 @@ class OptFilter:
 
         mask_list = []
         if "validity" in self.metrics:
-            valid_struc = parallel_run(structure_validity, relaxed_structures)
-            valid_comp = parallel_run(is_smact_valid, relaxed_structures)
-            valid_mask = np.array(valid_comp) & np.array(valid_struc)
+            if _use_rust(relaxed_structures):
+                import matinvent_rs
+
+                valid_mask = (
+                    matinvent_rs.structure_validity_from_structures(relaxed_structures)
+                    & matinvent_rs.smact_validity_from_structures(relaxed_structures)
+                )
+            else:
+                valid_struc = parallel_run(structure_validity, relaxed_structures)
+                valid_comp = parallel_run(is_smact_valid, relaxed_structures)
+                valid_mask = np.array(valid_comp) & np.array(valid_struc)
             mask_list.append(valid_mask)
 
         if "novel" in self.metrics:
