@@ -17,10 +17,10 @@ jobs:
           - {os: ubuntu-latest, python: "3.10", deps: '"numpy<2" "pandas<3"'}
           # A current NumPy 2 environment.
           - {os: ubuntu-latest, python: "3.12", deps: '"numpy>=2,<2.2" pandas'}
-          # arm64 + Apple Accelerate: the tests demand bitwise agreement only
-          # where the BLAS model is exact (see REFERENCE_PLATFORM in
-          # matinvent-rs/tests/test_consistency.py) and otherwise check the
-          # tolerance contract.
+          # macOS arm64: the tests demand bitwise agreement only on x86-64 +
+          # OpenBLAS (REFERENCE_PLATFORM in matinvent-rs/tests/test_consistency.py)
+          # and check the tolerance contract here; the strict step below
+          # records whether bitwise agreement holds on this BLAS too.
           - {os: macos-latest, python: "3.12", deps: '"numpy>=2,<2.2" pandas'}
     runs-on: ${{ matrix.os }}
     steps:
@@ -45,5 +45,13 @@ jobs:
       - name: Consistency tests vs Python reference
         run: |
           source .venv/bin/activate
-          python -c "import numpy, matinvent_rs; print(numpy.__version__, matinvent_rs.blas_profile())"
+          python -c "import numpy, matinvent_rs; print(numpy.__version__, numpy.show_config(mode='dicts')['Build Dependencies']['blas'].get('name'), matinvent_rs.blas_profile())"
           pytest -q --rootdir=. matinvent-rs/tests tests
+      # Bitwise agreement is only demanded on x86-64 + OpenBLAS, where it was
+      # verified at scale. This step records whether it also holds here.
+      - name: Strict bitwise check off the reference platform (informational)
+        if: runner.os == 'macOS'
+        continue-on-error: true
+        run: |
+          source .venv/bin/activate
+          MATINVENT_RS_STRICT=1 pytest -q -rx --rootdir=. matinvent-rs/tests

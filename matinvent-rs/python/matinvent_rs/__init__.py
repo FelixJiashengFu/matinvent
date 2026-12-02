@@ -9,27 +9,31 @@ batch: MatterGen's ``structure_validity`` and ``is_smact_valid``, plus the
   ``is_smact_valid`` (SMACT 3.1.0 data, early-exit search instead of the full
   Cartesian product). Exact: same boolean, same exception classes.
 * Geometry: pymatgen 2024.10.29's LLL reduction and minimum-image distances,
-  ported operation by operation. Three things keep it on pymatgen's numbers:
+  ported operation by operation. Four things keep it on pymatgen's numbers:
 
   - the summation order of every ``np.dot`` the reference makes (FMA or not,
     which lane adds what) is measured against the running NumPy/BLAS at first
     use (``blas_profile()``), because it differs between NumPy 1 and 2 and
-    between CPUs;
+    between CPUs: one of five modelled orders for each 3-term dot product,
+    one of three for the 2-term Gram-Schmidt update;
   - ``np.linalg.lstsq`` in the LLL loop follows LAPACK ``dgelsd`` step by step;
   - the inverse of each LLL mapping is NumPy's own ``np.linalg.inv``, called
     here on the mappings the Rust LLL returns, exactly as pymatgen does;
   - the two cell checks (``volume < 0.1``, ``max(abc) < 25``) are decided in
     Rust only when no summation order could change them; otherwise (in
-    practice only degenerate cells) NumPy computes them with the reference's
-    own expressions, because NumPy 1's BLAS picks its summation order by the
-    memory layout of the lattice array.
+    practice only degenerate cells, or values within a few ulps of a
+    threshold) NumPy computes them with the reference's own expressions,
+    because NumPy 1's BLAS picks its summation order by the memory layout of
+    the lattice array.
 
-  The contract the tests enforce: distances within 1e-10 Å of pymatgen's
-  (usually bit for bit), the same boolean except for a structure whose
-  shortest distance is within 1e-9 Å of the 0.5 Å cutoff or whose volume is
-  within 1e-9 of 0.1, and the same exception class. See
-  ``tests/test_consistency.py`` and the README for the measured numbers and
-  the platforms they were measured on.
+  The contract the tests enforce: on x86-64 with OpenBLAS, where every
+  modelled order was confirmed (``blas_profile()["exact"]``), bitwise-identical
+  LLL bases and distance matrices, the same booleans and the same exception
+  classes. Elsewhere: distances within 1e-10 Å of pymatgen's, the same boolean
+  except for a structure whose shortest distance is within 1e-9 Å of the
+  0.5 Å cutoff or whose volume is within 1e-9 of 0.1, and the same exception
+  class except on degenerate cells. See ``tests/test_consistency.py`` and the
+  README for the measured numbers and the platforms they were measured on.
 
 Supported inputs are ordered, fully periodic structures (``supports``), which
 is what MatterGen and DiffCSP generate. The helpers below accept
@@ -39,6 +43,7 @@ kernels live in ``matinvent_rs._core``.
 
 from __future__ import annotations
 
+import functools
 import warnings
 from typing import Dict, Sequence, Tuple
 
@@ -63,6 +68,38 @@ __all__ = [
     "distance_matrix",
     "calculate_lll",
 ]
+
+
+# What Rust raises for pymatgen's NumPy 1 casting failure in the LLL (an LLL
+# coefficient outside [-2**63, 2**64) turns ``q * a[:, i - 1]`` into an object
+# array that cannot be subtracted in place from a float64 one).
+_OBJECT_CAST = (
+    "Cannot cast ufunc 'subtract' output from dtype('O') to dtype('float64') "
+    "with casting rule 'same_kind'"
+)
+
+
+def _numpy_exceptions(fn):
+    """Re-raise Rust's stand-in for that casting failure as NumPy's own
+    exception. NumPy 1 raises a private ``TypeError`` subclass
+    (``numpy.core._exceptions._UFuncOutputCastingError``); the same in-place
+    subtraction reproduces it, so the caller sees exactly the reference's class."""
+
+    @functools.wraps(fn)
+    def wrapper(*args, **kwargs):
+        try:
+            return fn(*args, **kwargs)
+        except TypeError as e:
+            if type(e) is not TypeError or str(e) != _OBJECT_CAST:
+                raise
+            try:
+                a = np.zeros(1)
+                a -= np.array([2**64], dtype=object)
+            except TypeError as numpy_error:
+                raise numpy_error from None
+            raise
+
+    return wrapper
 
 
 def supports(structure) -> bool:
@@ -262,6 +299,7 @@ def _cell_checks(lattices: np.ndarray, max_abc: float, volume_of, max_abc_of):
     return vol, abc
 
 
+@_numpy_exceptions
 def invalid_filter_mask(lattices, frac_coords, atomic_numbers, num_atoms,
                         cutoff: float = 0.5, max_abc: float = 25.0, parallel: bool = True,
                         _volume_of=None, _max_abc_of=None) -> np.ndarray:
@@ -277,6 +315,7 @@ def invalid_filter_mask(lattices, frac_coords, atomic_numbers, num_atoms,
                                      cutoff=float(cutoff), parallel=bool(parallel))
 
 
+@_numpy_exceptions
 def structure_validity_batch(lattices, frac_coords, num_atoms, cutoff: float = 0.5,
                              parallel: bool = True, _volume_of=None) -> np.ndarray:
     """Batched MatterGen ``structure_validity``."""
@@ -290,6 +329,7 @@ def structure_validity_batch(lattices, frac_coords, num_atoms, cutoff: float = 0
                                           cutoff=float(cutoff), parallel=bool(parallel))
 
 
+@_numpy_exceptions
 def padded_min_distance_batch(lattices, frac_coords, num_atoms, cutoff: float = 0.5,
                               parallel: bool = True) -> np.ndarray:
     """``min(distance_matrix + diag(cutoff + 10))`` per structure."""
@@ -309,6 +349,7 @@ def smact_validity_batch(atomic_numbers, num_atoms, parallel: bool = True) -> np
     )
 
 
+@_numpy_exceptions
 def distance_matrix(lattice, frac_coords) -> np.ndarray:
     """pymatgen ``Structure.distance_matrix``, flattened row-major (n*n,)."""
     lat = _float_array(lattice, 2, "lattice")[None]
@@ -318,6 +359,7 @@ def distance_matrix(lattice, frac_coords) -> np.ndarray:
     return _core.distance_matrix(lll[0], inv[0], frac, arith=_arith())
 
 
+@_numpy_exceptions
 def calculate_lll(lattice):
     """pymatgen ``Lattice._calculate_lll()`` as two flat 9-lists (matrix, mapping)."""
     lat = _float_array(lattice, 2, "lattice")[None]
@@ -384,6 +426,7 @@ def _smact_in_reference_order(structures: Sequence, parallel: bool) -> np.ndarra
     return run(structures)
 
 
+@_numpy_exceptions
 def invalid_filter_mask_from_structures(
     structures: Sequence, cutoff: float = 0.5, max_abc: float = 25.0, parallel: bool = True
 ) -> np.ndarray:
@@ -402,6 +445,7 @@ def invalid_filter_mask_from_structures(
                                _max_abc_of=lambda i: max(list(structures[i].lattice.abc)))
 
 
+@_numpy_exceptions
 def structure_validity_from_structures(
     structures: Sequence, cutoff: float = 0.5, parallel: bool = True
 ) -> np.ndarray:

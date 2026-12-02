@@ -11,28 +11,28 @@ MatInvent runs these three checks on generated crystals in `invalid_filter`, and
 | Python 参考 · Python reference | Rust | 一致性 · Agreement |
 |---|---|---|
 | MatterGen `is_smact_valid` → SMACT 3.1.0 | `smact::is_smact_valid` | **严格相同**：输出等价的重新实现（首个合格组合即返回 + 电荷界剪枝），异常类型一致 · **exact**: output-equivalent reimplementation (early exit + charge-bound pruning), same exception classes |
-| MatterGen `structure_validity` → pymatgen `Structure.distance_matrix`, `Lattice.volume` | `lattice` | x86-64 + OpenBLAS（NumPy 1.26 与 2.1 实测）上 LLL 基、距离矩阵**逐位相同**，布尔与异常严格相同；其他平台：距离 ≤ 1e-10 Å，布尔相同（距截断值或体积阈值 1e-9 以内的平局除外）· on x86-64 with OpenBLAS (measured with NumPy 1.26 and 2.1) the LLL basis and the distance matrix are **bitwise identical**, booleans and exceptions exactly the same; elsewhere distances within 1e-10 Å and the same booleans except ties within 1e-9 of the cutoff or the volume threshold |
+| MatterGen `structure_validity` → pymatgen `Structure.distance_matrix`, `Lattice.volume` | `lattice` | x86-64 + OpenBLAS（NumPy 1.26 与 2.1 实测）上 LLL 基、距离矩阵**逐位相同**，布尔与异常类严格相同；其他平台：距离 ≤ 1e-10 Å，布尔相同（距截断值或体积阈值 1e-9 以内的平局除外）· on x86-64 with OpenBLAS (measured with NumPy 1.26 and 2.1) the LLL basis and the distance matrix are **bitwise identical**, booleans and exception classes exactly the same; elsewhere distances within 1e-10 Å and the same booleans except ties within 1e-9 of the cutoff or the volume threshold |
 | `max(lattice.abc) < 25` | `lattice::abc_ok` | 严格相同 · exact |
 
 ### 怎样对上 pymatgen 的每一位 · How it matches pymatgen bit for bit
 
 LLL 约化与 27 镜像循环按 pymatgen 2024.10.29 / Cython 的运算顺序移植。剩下的差别都来自 NumPy 调用，分别这样处理：
 
-1. **`np.dot` 的求和顺序。** OpenBLAS 对 3 维点积的求和顺序（是否用 FMA、哪两项先加）随 NumPy 版本、CPU 和数组的步长而变：NumPy 2.1 是 FMA 链，NumPy 1.26 是普通加法，连续向量还分两个 SIMD 通道。`matinvent_rs` 第一次使用时，用与 pymatgen 相同形状和步长的数组把每个调用点跑一遍，从五种候选顺序里选出与 NumPy 完全一致的那种（`matinvent_rs.blas_profile()` 可查看）。
+1. **`np.dot` 的求和顺序。** OpenBLAS 对 3 维点积的求和顺序（是否用 FMA、哪两项先加）随 NumPy 版本、CPU 和数组的步长而变：NumPy 2.1 是 FMA 链，NumPy 1.26 是普通加法，连续向量还分两个 SIMD 通道。`matinvent_rs` 第一次使用时，用与 pymatgen 相同形状和步长的数组把七个调用点各跑 64 次，为每个调用点选出与 NumPy 完全一致的求和顺序：三项点积有五种候选，Gram–Schmidt 更新里的两项求和有三种（`matinvent_rs.blas_profile()` 可查看）。
 2. **`np.linalg.lstsq`**（LLL 的一个分支）。按 LAPACK `dgelsd`/`dlalsd` 对 2×2 对角系统的实际步骤复现：预缩放、倒数缩放、`rcond` 截断、NaN/inf 的传播方式。
 3. **`np.linalg.inv`**（LLL 映射的逆）。不模拟：Rust 先算出所有 LLL 映射，再由 Python 包装层调用 NumPy 自己的 `np.linalg.inv`，与 pymatgen 完全同一个计算。
-4. **体积与 `max(abc)` 两个晶胞判断。** NumPy 1 计算 `Lattice.volume` 时，求和顺序取决于晶格数组的内存布局（C 序还是 Fortran 序），而 Rust 只拿到数值。所以 Rust 只在“任何求和顺序都给出同一结论”时才自己判断（有严格的舍入误差界）；否则（实际上只有退化晶胞，或恰好在阈值上的值）交给 NumPy，用参考实现自己的表达式计算。
+4. **体积与 `max(abc)` 两个晶胞判断。** NumPy 1 计算 `Lattice.volume` 时，求和顺序取决于晶格数组的内存布局（C 序还是 Fortran 序），而 Rust 只拿到数值。所以 Rust 只在“任何求和顺序都给出同一结论”时才自己判断（有严格的舍入误差界）；否则（实际上只有退化晶胞，或距阈值几个 ulp 以内的值）交给 NumPy，用参考实现自己的表达式计算。
 
 The LLL reduction and the 27-image loop follow pymatgen 2024.10.29 / Cython operation by operation. Every remaining difference comes from a NumPy call, handled as follows:
 
-1. **`np.dot` summation order.** How OpenBLAS sums a 3-term dot product (FMA or not, which pair first) depends on the NumPy version, the CPU and the strides: NumPy 2.1 uses an FMA chain, NumPy 1.26 plain adds, with two SIMD lanes for contiguous vectors. At first use, `matinvent_rs` runs every call site on arrays shaped and strided like pymatgen's and picks, out of five modelled orders, the one that reproduces NumPy exactly (see `matinvent_rs.blas_profile()`).
+1. **`np.dot` summation order.** How OpenBLAS sums a 3-term dot product (FMA or not, which pair first) depends on the NumPy version, the CPU and the strides: NumPy 2.1 uses an FMA chain, NumPy 1.26 plain adds, with two SIMD lanes for contiguous vectors. At first use, `matinvent_rs` runs each of the seven call sites 64 times on arrays shaped and strided like pymatgen's and picks, for each, the modelled order that reproduces NumPy exactly: one of five for the 3-term dot products, one of three for the 2-term sum in the Gram–Schmidt update (see `matinvent_rs.blas_profile()`).
 2. **`np.linalg.lstsq`** (one branch of the LLL). Reproduced from LAPACK `dgelsd`/`dlalsd` for the 2×2 diagonal system it solves: the pre-scaling, the reciprocal scalings, the `rcond` truncation and how NaN/inf propagate.
 3. **`np.linalg.inv`** (inverse of the LLL mapping). Not emulated: Rust returns all LLL mappings, and the Python wrapper calls NumPy's own `np.linalg.inv` on them, the very computation pymatgen does.
-4. **The two cell checks, volume and `max(abc)`.** Under NumPy 1 the summation order of `Lattice.volume` depends on the memory layout of the lattice array (C or Fortran order), and Rust only sees the values. So Rust decides only when every summation order gives the same answer (a rigorous rounding-error bound); otherwise (in practice only degenerate cells, or a value exactly at the threshold) NumPy decides, with the reference's own expressions.
+4. **The two cell checks, volume and `max(abc)`.** Under NumPy 1 the summation order of `Lattice.volume` depends on the memory layout of the lattice array (C or Fortran order), and Rust only sees the values. So Rust decides only when every summation order gives the same answer (a rigorous rounding-error bound); otherwise (in practice only degenerate cells, or a value within a few ulps of the threshold) NumPy decides, with the reference's own expressions.
 
-在 BLAS 顺序不属于这五种的平台（例如 Apple Accelerate），`blas_profile()["exact"]` 为假，契约退回到上表的容差；Rust 的距离与精确值的差距在 1e-15 相对量级。
+其他平台上校准照样进行。CI 的 macOS arm64 机器（NumPy 2.1.3 官方轮子）上，七个调用点都找到了完全一致的模型（`exact` 为真）。但逐位一致只在 x86-64 + OpenBLAS 上做过大规模验证，所以测试在其他平台只要求上表的容差；CI 另在 macOS 上用严格模式（`MATINVENT_RS_STRICT=1`）跑一遍，记录逐位一致是否也成立。如果某个平台的求和顺序不在模型之内，`exact` 为假。
 
-On a platform whose BLAS order is none of the five (Apple Accelerate, for instance), `blas_profile()["exact"]` is false and the contract falls back to the tolerances in the table; Rust's distances are then within ~1e-15 relative of the exact ones.
+Calibration runs on other platforms too. On CI's macOS arm64 runner (the official NumPy 2.1.3 wheel) it found an exactly matching model at all seven call sites (`exact` is true). Bitwise agreement has only been verified at scale on x86-64 with OpenBLAS, though, so elsewhere the tests demand only the tolerances in the table; CI additionally runs the macOS leg in strict mode (`MATINVENT_RS_STRICT=1`) and records whether bitwise agreement holds there too. Where a platform's summation order is not among the modelled ones, `exact` is false.
 
 ## 安装 · Install
 
@@ -74,7 +74,7 @@ matinvent_rs.blas_profile()         # measured summation orders, {"exact": True,
 | LLL 的 `lstsq` 分支里 Gram–Schmidt 范数非有限 · non-finite Gram–Schmidt norm in the LLL `lstsq` branch | `numpy.linalg.LinAlgError` ("SVD did not converge") | `numpy.linalg.LinAlgError` |
 | `lstsq` 右端非有限（范数有限）· non-finite `lstsq` right-hand side (finite norms) | 解为 NaN/inf，随后 `round()` 抛 `ValueError`/`OverflowError` · NaN/inf solution, then `round()` raises `ValueError`/`OverflowError` | 同参考 · same as the reference |
 | NumPy 2：对基矢 0 的约化系数超出 int64 · NumPy 2: size-reduction coefficient against basis vector 0 outside int64 | `OverflowError` | `OverflowError` |
-| NumPy 1：任一约化系数超出 [−2⁶³, 2⁶⁴) · NumPy 1: any size-reduction coefficient outside [−2⁶³, 2⁶⁴) | `TypeError` 的子类 `UFuncTypeError` · `UFuncTypeError`, a `TypeError` subclass | `TypeError` |
+| NumPy 1：任一约化系数超出 [−2⁶³, 2⁶⁴) · NumPy 1: any size-reduction coefficient outside [−2⁶³, 2⁶⁴) | `TypeError` 的私有子类 `_UFuncOutputCastingError` · `_UFuncOutputCastingError`, a private `TypeError` subclass | 同一个类（由同一个 NumPy 运算抛出）· the same class (raised by the same NumPy operation) |
 | 无序结构做 SMACT · disordered, SMACT | `AttributeError` | `AttributeError` |
 | 非全周期 · not fully periodic | 正常计算 · computed | `NotImplementedError`（`opt_filter` 回退 · falls back） |
 
@@ -91,9 +91,10 @@ The parallel kernels use Rayon's global thread pool, whose threads do not exist 
 ## 测试 · Tests
 
 ```bash
-cargo test --release                                   # Rust 单元测试 · unit tests
+# 以下均在仓库根目录运行 · run everything from the repository root
+(cd matinvent-rs && cargo test --release)              # Rust 单元测试 · unit tests
 pip install pytest "pymatgen==2024.10.29" "smact==3.1.0"   # Python 3.10–3.12（pymatgen 2024.10.29 的要求 · what pymatgen 2024.10.29 supports）
-pytest -q --rootdir=. matinvent-rs/tests tests         # 在仓库根目录运行 · from the repository root
+pytest -q --rootdir=. matinvent-rs/tests tests
 MATINVENT_RS_FUZZ=5000 MATINVENT_RS_REPORT=report.json pytest -q --rootdir=. matinvent-rs/tests   # 大规模 + 统计 · large run + stats
 python matinvent-rs/bench/bench_invalid_filter.py --out matinvent-rs/bench/results.json
 ```
@@ -102,9 +103,9 @@ python matinvent-rs/bench/bench_invalid_filter.py --out matinvent-rs/bench/resul
 
 Benchmarks (NumPy 1.26 and 2.1, 4-core x86-64 sandbox): about 8–32× faster than upstream's process-pool path on MatterGen-like batches and about 200–400× on multivalent multi-element compositions; the table and how to read it are in `docs/ARCHITECTURE.md` §9.4, raw data in `bench/results_np1.json` and `bench/results_np2.json`.
 
-六族随机晶体（MatterGen 风格、强斜切、边界/重复原子、截断值附近、多价态多元素、高对称晶胞 + 特殊位置）在 x86-64 + OpenBLAS 上要求 LLL 与距离矩阵逐位相同、布尔严格相同（不设容差带）；七族病态晶胞（精确/近似共面、基矢长度比约 2⁶³、接近浮点上限的数、强烈未约化的基）要求结论或异常相同；外加全部 84,048 个二元组成 A<sub>x</sub>B<sub>y</sub>（Z ≤ 103，x, y ≤ 4）的穷举 SMACT 比对、恰好落在阈值上的边界、内存布局、异常类型与优先级、fork 安全。仓库根目录的 `tests/test_opt_filter_dispatch.py` 检查 `opt_filter` 的 Rust/Python 分派，并核实 Rust 内核确实被调用（需要先装好 `matinvent_rs`）。CI 同时跑 MatInvent 自己的环境（Python 3.10 + NumPy 1）和 NumPy 2。`tests/reference_mattergen.py` 是 MatterGen @ 5bb2b39（MatInvent `env.yml` 固定的提交，MIT）中相关函数的逐字拷贝，测试不需要 MatterGen 与 PyTorch。
+六族随机晶体（MatterGen 风格、强斜切、边界/重复原子、截断值附近、多价态多元素、高对称晶胞 + 特殊位置）在 x86-64 + OpenBLAS 上要求 LLL 与距离矩阵逐位相同、布尔严格相同（不设容差带）；七族病态晶胞（精确/近似共面、基矢长度比约 2⁶³、接近浮点上限的数、强烈未约化的基）要求结论或异常相同；外加全部 84,048 个二元组成 A<sub>x</sub>B<sub>y</sub>（Z ≤ 103，x, y ≤ 4）的穷举 SMACT 比对、恰好落在三个阈值上及其前后一个 ulp 的边界、内存布局、异常类型与优先级、fork 安全。仓库根目录的 `tests/test_opt_filter_dispatch.py` 检查 `opt_filter` 的 Rust/Python 分派，并核实 Rust 内核确实被调用（需要先装好 `matinvent_rs`）。CI 同时跑 MatInvent 自己的环境（Python 3.10 + NumPy 1）和 NumPy 2。`tests/reference_mattergen.py` 是 MatterGen @ 5bb2b39（MatInvent `env.yml` 固定的提交，MIT）中相关函数的逐字拷贝，测试不需要 MatterGen 与 PyTorch。
 
-Six randomised families (MatterGen-like, skewed, edge cases, near-cutoff, multivalent multi-element, high-symmetry cells with special positions) must give bitwise-identical LLL bases and distance matrices and exactly the same booleans (no tie band) on x86-64 with OpenBLAS; seven families of pathological cells (exactly or nearly coplanar, basis-length ratios near 2⁶³, values near the float64 limit, strongly non-reduced bases) must give the same verdict or exception. On top of that: an exhaustive SMACT check of all 84,048 binary compositions A<sub>x</sub>B<sub>y</sub> (Z ≤ 103, x, y ≤ 4), values exactly at the thresholds, memory layouts, exception classes and precedence, and fork safety. `tests/test_opt_filter_dispatch.py` at the repository root checks `opt_filter`'s Rust/Python dispatch and that the Rust kernels really ran (needs `matinvent_rs` installed). CI runs both MatInvent's own environment (Python 3.10 + NumPy 1) and NumPy 2. `tests/reference_mattergen.py` vendors the relevant functions verbatim from MatterGen @ 5bb2b39 (the commit pinned in MatInvent's `env.yml`, MIT), so the tests need neither MatterGen nor PyTorch.
+Six randomised families (MatterGen-like, skewed, edge cases, near-cutoff, multivalent multi-element, high-symmetry cells with special positions) must give bitwise-identical LLL bases and distance matrices and exactly the same booleans (no tie band) on x86-64 with OpenBLAS; seven families of pathological cells (exactly or nearly coplanar, basis-length ratios near 2⁶³, values near the float64 limit, strongly non-reduced bases) must give the same verdict or exception. On top of that: an exhaustive SMACT check of all 84,048 binary compositions A<sub>x</sub>B<sub>y</sub> (Z ≤ 103, x, y ≤ 4), values exactly at the three thresholds and one ulp either side, memory layouts, exception classes and precedence, and fork safety. `tests/test_opt_filter_dispatch.py` at the repository root checks `opt_filter`'s Rust/Python dispatch and that the Rust kernels really ran (needs `matinvent_rs` installed). CI runs both MatInvent's own environment (Python 3.10 + NumPy 1) and NumPy 2. `tests/reference_mattergen.py` vendors the relevant functions verbatim from MatterGen @ 5bb2b39 (the commit pinned in MatInvent's `env.yml`, MIT), so the tests need neither MatterGen nor PyTorch.
 
 ## 升级 SMACT 时 · When SMACT changes
 

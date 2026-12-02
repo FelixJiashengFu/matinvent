@@ -149,10 +149,8 @@ def _both(fn, batch, monkeypatch):
 
 
 def _same(rust, py):
-    """Same mask (values, dtype, shape) or the same exception class. NumPy 1
-    raises a private TypeError subclass where Rust raises TypeError."""
-    if py[0] == "exc" and rust[0] == "exc" and rust[1] is TypeError and issubclass(py[1], TypeError):
-        return True
+    """Same mask (values, dtype, shape) or exactly the same exception class
+    (including NumPy 1's private casting error)."""
     return rust == py
 
 

@@ -38,7 +38,7 @@ pub struct FilterOutcome {
 
 /// The fallible part of `structure_validity` once the LLL reduction and the
 /// inverse of its mapping are known: an earlier error (`status`) wins, then
-/// an empty structure (`dist_mat.min()` of a zero-size array).
+/// an empty structure (a `ValueError`, as pymatgen's shape mismatch in `np.dot`).
 pub fn prepare(
     status: Option<LatticeError>,
     lll: &Mat3,

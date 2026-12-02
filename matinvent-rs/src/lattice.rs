@@ -60,7 +60,9 @@
 //!   vector 0 (`q * np.array([1])`) raises `OverflowError`; under NumPy 1's
 //!   value-based casting, any coefficient outside [-2^63, 2^64) becomes an
 //!   object array and the in-place subtraction raises a `TypeError`;
-//! * an empty structure: `np.min` of a zero-size array raises `ValueError`.
+//! * an empty structure: `ValueError`. pymatgen fails in
+//!   `np.dot(frac_coords, lll_inverse)` on the shape mismatch; only the class is
+//!   reproduced, the message is that of `np.min` on a zero-size array.
 //!
 //! Known upstream limitations kept on purpose: the 27-image search on the
 //! LLL basis is not guaranteed to find the true minimum image for
@@ -91,7 +93,8 @@ pub enum LatticeError {
     IntOverflow,
     /// NumPy 1: `a -= q * a` with `q` outside [-2^63, 2^64) -> `TypeError`.
     ObjectCast,
-    /// `dist_mat.min()` on a structure without sites -> `ValueError`.
+    /// A structure without sites -> `ValueError` (pymatgen: shape mismatch in
+    /// `np.dot(frac_coords, lll_inverse)`; same class, different message).
     Empty,
 }
 

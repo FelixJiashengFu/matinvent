@@ -3,7 +3,8 @@ MatterGen @ 5bb2b39). Run with ``pytest -q tests``.
 
 ``MATINVENT_RS_FUZZ`` scales the number of random structures per family
 (default 400). ``MATINVENT_RS_REPORT=out.json`` writes the agreement
-statistics (see conftest.py).
+statistics (see conftest.py). ``MATINVENT_RS_STRICT=1`` demands the bitwise
+reference-platform behaviour on any platform (to probe a new BLAS).
 
 What is exact and what is not
 -----------------------------
@@ -57,7 +58,9 @@ def _blas_names():
 
 
 PROFILE = mrs.blas_profile()
-REFERENCE_PLATFORM = bool(PROFILE["exact"]) and "openblas" in _blas_names()
+REFERENCE_PLATFORM = (bool(PROFILE["exact"]) and "openblas" in _blas_names()) or (
+    os.environ.get("MATINVENT_RS_STRICT", "") == "1"
+)
 TIE_BAND = 0.0 if REFERENCE_PLATFORM else 1e-9
 
 
@@ -75,6 +78,10 @@ def _padded_min(s):
 
 
 def _near_tie(s):
+    """Off the reference platform, a flip this close to a threshold is allowed.
+    On it the band is zero and nothing is excused, not even an exact tie."""
+    if TIE_BAND <= 0:
+        return False
     return abs(_padded_min(s) - CUTOFF) <= TIE_BAND or abs(s.volume - 0.1) <= TIE_BAND
 
 
@@ -176,20 +183,33 @@ def test_known_lstsq_tie():
 
 
 def test_exact_boundaries():
-    """The comparisons themselves: distance == cutoff is valid (strict <),
-    volume == 0.1 is valid, max(abc) == 25 is filtered out (strict <)."""
+    """The comparisons themselves, at each threshold and one ulp either side:
+    distance == cutoff is valid (strict <), volume == 0.1 is valid, and
+    max(abc) == 25 is filtered out (strict <)."""
+    import math
+
+    def two_atoms(d):  # 2 Å cell: the frac -> Cartesian product is exact
+        return Structure(np.eye(3) * 2.0, ["Na", "Cl"], [[0, 0, 0], [d / 2, 0, 0]])
+
+    def thin_cell(v):
+        return Structure(np.diag([v, 1.0, 1.0]), ["Na"], [[0, 0, 0]])
+
+    d_lo, d_hi = math.nextafter(0.5, 0), math.nextafter(0.5, 1)
+    v_lo, v_hi = math.nextafter(0.1, 0), math.nextafter(0.1, 1)
     cases = [
-        Structure(np.eye(3), ["Na", "Cl"], [[0, 0, 0], [0.5, 0, 0]]),  # d == 0.5 exactly
-        Structure(np.eye(3), ["Na", "Cl"], [[0, 0, 0], [0.4999999999999999, 0, 0]]),
-        Structure(np.diag([0.1, 1.0, 1.0]), ["Na"], [[0, 0, 0]]),  # volume == 0.1
-        Structure(np.diag([0.09999999999999999, 1.0, 1.0]), ["Na"], [[0, 0, 0]]),
+        two_atoms(d_lo), two_atoms(0.5), two_atoms(d_hi),
+        thin_cell(v_lo), thin_cell(0.1), thin_cell(v_hi),
+        Structure(np.diag([math.nextafter(25.0, 0), 5, 5]), ["Na", "Cl"], [[0, 0, 0], [0.5, 0.5, 0.5]]),
         Structure(np.eye(3) * 25.0, ["Na", "Cl"], [[0, 0, 0], [0.5, 0.5, 0.5]]),  # abc == 25
-        Structure(np.diag([24.999999999999996, 5, 5]), ["Na", "Cl"], [[0, 0, 0], [0.5, 0.5, 0.5]]),
-        Structure(np.diag([25.000000000000004, 5, 5]), ["Na", "Cl"], [[0, 0, 0], [0.5, 0.5, 0.5]]),
+        Structure(np.diag([math.nextafter(25.0, 30), 5, 5]), ["Na", "Cl"], [[0, 0, 0], [0.5, 0.5, 0.5]]),
     ]
+    # the reference really computes the intended values
+    assert [float(s.distance_matrix[0, 1]) for s in cases[:3]] == [d_lo, 0.5, d_hi]
+    assert [float(s.volume) for s in cases[3:6]] == [v_lo, 0.1, v_hi]
     ref_v = [structure_validity(s) for s in cases]
     ref_m = invalid_filter_reference(cases, use_pool=False)
-    assert ref_v[:4] == [True, False, True, False]
+    assert ref_v[:6] == [False, True, True, False, True, True]
+    assert list(ref_m[6:]) == [True, False, False]
     np.testing.assert_array_equal(mrs.structure_validity_from_structures(cases), ref_v)
     np.testing.assert_array_equal(mrs.invalid_filter_mask_from_structures(cases), ref_m)
     lat, frac, z, na = mrs.pack_structures(cases)
@@ -327,11 +347,8 @@ _ERROR_CASES = {
 
 
 def _same_exception(ref_t, rs_t):
-    """Same class, except that NumPy 1's casting failure is a private
-    subclass of TypeError (numpy.core._exceptions._UFuncOutputCastingError),
-    which Rust raises as TypeError."""
-    if ref_t is not None and rs_t is TypeError and issubclass(ref_t, TypeError):
-        return True
+    """Exactly the same class, including NumPy 1's private casting error
+    (numpy.core._exceptions._UFuncOutputCastingError)."""
     return ref_t is rs_t
 
 
