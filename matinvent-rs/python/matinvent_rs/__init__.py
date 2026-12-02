@@ -125,7 +125,7 @@ def supports(structure) -> bool:
 # the same expressions on random inputs and keep, for each call site, the
 # modelled order that reproduces every result.
 
-_SITES = ("volume", "norm", "coef1", "coef2", "back2", "rhs", "frac")
+_SITES = ("volume", "norm", "coef1", "coef2", "back2", "rhs", "frac", "frac1")
 _PROBES = 64
 _profile = None  # (arith tuple for _core, description dict)
 
@@ -177,12 +177,14 @@ def _measure_profile():
             for j in range(2):
                 score3("rhs", g[0, j], a[:, 2], b[:, j])
             inv = np.linalg.inv(rng.normal(size=(3, 3)))  # lll_inverse
-            for n in (1, 2, 5):
+            # get_lll_frac_coords: gemm for several sites, gemv for one site
+            # (some OpenBLAS kernels, e.g. Haswell/Zen, order the two differently)
+            for n in (1, 2, 3, 5, 8):
                 fc = rng.uniform(-0.2, 1.2, (n, 3))
-                g = np.dot(fc, inv)  # get_lll_frac_coords
+                g = np.dot(fc, inv)
                 for r in range(n):
                     for j in range(3):
-                        score3("frac", g[r, j], fc[r], inv[:, j])
+                        score3("frac1" if n == 1 else "frac", g[r, j], fc[r], inv[:, j])
 
     choice, desc, exact = [], {}, True
     for site in _SITES:

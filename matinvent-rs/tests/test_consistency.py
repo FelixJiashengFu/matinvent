@@ -237,12 +237,59 @@ def test_volume_follows_the_lattice_memory_layout():
 
 def test_blas_profile():
     p = mrs.blas_profile()
-    assert set(p) == {"volume", "norm", "coef1", "coef2", "back2", "rhs", "frac", "nep50", "exact"}
+    assert set(p) == {"volume", "norm", "coef1", "coef2", "back2", "rhs", "frac", "frac1",
+                      "nep50", "exact"}
     assert p["nep50"] == (int(np.__version__.split(".")[0]) >= 2)
     record("platform", numpy=np.__version__, blas=_blas_names(), machine=platform.machine(),
            **{k: str(v) for k, v in p.items()})
-    if platform.machine() in ("x86_64", "AMD64") and "openblas" in _blas_names():
-        assert p["exact"], p
+
+
+def _cpu_flags():
+    try:
+        with open("/proc/cpuinfo") as f:
+            for line in f:
+                if line.startswith("flags"):
+                    return set(line.split(":", 1)[1].split())
+    except OSError:
+        pass
+    return set()
+
+
+# OpenBLAS x86-64 kernel families and the CPU features they need.
+_KERNELS = {
+    "Prescott": {"pni"},
+    "Nehalem": {"ssse3", "sse4_2"},
+    "Sandybridge": {"avx"},
+    "Haswell": {"avx2", "fma"},
+    "Zen": {"avx2", "fma"},
+    "SkylakeX": {"avx512f", "avx512cd", "avx512bw", "avx512dq", "avx512vl"},
+}
+
+
+@pytest.mark.parametrize("kernel", list(_KERNELS))
+def test_other_openblas_kernels(kernel):
+    """The summation orders differ between OpenBLAS kernels (and so between
+    CPUs). Force each kernel family this CPU can run (OPENBLAS_CORETYPE, in a
+    fresh process) and demand that calibration finds an exact model and that
+    LLL mappings, distance matrices and verdicts are bitwise identical."""
+    import json
+    import subprocess
+
+    if not (sys.platform.startswith("linux") and platform.machine() == "x86_64"
+            and "openblas" in _blas_names()):
+        pytest.skip("needs Linux x86-64 with OpenBLAS")
+    if not _KERNELS[kernel] <= _cpu_flags():
+        pytest.skip(f"this CPU cannot run the {kernel} kernels")
+    env = dict(os.environ, OPENBLAS_CORETYPE=kernel)
+    env.pop("MATINVENT_RS_STRICT", None)
+    script = os.path.join(os.path.dirname(os.path.abspath(__file__)), "kernel_check.py")
+    res = subprocess.run([sys.executable, script, str(max(30, N // 8))], env=env,
+                         capture_output=True, text=True, timeout=600)
+    assert res.returncode == 0, res.stderr[-2000:]
+    out = json.loads(res.stdout.strip().splitlines()[-1])
+    record(f"kernel_{kernel}", **{k: (str(v) if isinstance(v, dict) else v) for k, v in out.items()})
+    assert out["profile"]["exact"], out["profile"]
+    assert (out["lll"], out["dist"], out["validity"], out["mask"]) == (0, 0, 0, 0), out
 
 
 def test_stacked_inverse_equals_single_inverses():

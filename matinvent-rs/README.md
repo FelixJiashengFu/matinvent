@@ -11,28 +11,32 @@ MatInvent runs these three checks on generated crystals in `invalid_filter`, and
 | Python 参考 · Python reference | Rust | 一致性 · Agreement |
 |---|---|---|
 | MatterGen `is_smact_valid` → SMACT 3.1.0 | `smact::is_smact_valid` | **严格相同**：输出等价的重新实现（首个合格组合即返回 + 电荷界剪枝），异常类型一致 · **exact**: output-equivalent reimplementation (early exit + charge-bound pruning), same exception classes |
-| MatterGen `structure_validity` → pymatgen `Structure.distance_matrix`, `Lattice.volume` | `lattice` | x86-64 + OpenBLAS（NumPy 1.26 与 2.1 实测）上 LLL 基、距离矩阵**逐位相同**，布尔与异常类严格相同；其他平台：距离 ≤ 1e-10 Å，布尔相同（距截断值或体积阈值 1e-9 以内的平局除外）· on x86-64 with OpenBLAS (measured with NumPy 1.26 and 2.1) the LLL basis and the distance matrix are **bitwise identical**, booleans and exception classes exactly the same; elsewhere distances within 1e-10 Å and the same booleans except ties within 1e-9 of the cutoff or the volume threshold |
+| MatterGen `structure_validity` → pymatgen `Structure.distance_matrix`, `Lattice.volume` | `lattice` | x86-64 + OpenBLAS（NumPy 1.26 与 2.1、六类 OpenBLAS 内核实测）上 LLL 基、距离矩阵**逐位相同**，布尔与异常类严格相同；其他平台：距离 ≤ 1e-10 Å，布尔相同（距截断值或体积阈值 1e-9 以内的平局除外）· on x86-64 with OpenBLAS (measured with NumPy 1.26 and 2.1 and six OpenBLAS kernel families) the LLL basis and the distance matrix are **bitwise identical**, booleans and exception classes exactly the same; elsewhere distances within 1e-10 Å and the same booleans except ties within 1e-9 of the cutoff or the volume threshold |
 | `max(lattice.abc) < 25` | `lattice::abc_ok` | 严格相同 · exact |
 
 ### 怎样对上 pymatgen 的每一位 · How it matches pymatgen bit for bit
 
 LLL 约化与 27 镜像循环按 pymatgen 2024.10.29 / Cython 的运算顺序移植。剩下的差别都来自 NumPy 调用，分别这样处理：
 
-1. **`np.dot` 的求和顺序。** OpenBLAS 对 3 维点积的求和顺序（是否用 FMA、哪两项先加）随 NumPy 版本、CPU 和数组的步长而变：NumPy 2.1 是 FMA 链，NumPy 1.26 是普通加法，连续向量还分两个 SIMD 通道。`matinvent_rs` 第一次使用时，用与 pymatgen 相同形状和步长的数组把七个调用点各跑 64 次，为每个调用点选出与 NumPy 完全一致的求和顺序：三项点积有五种候选，Gram–Schmidt 更新里的两项求和有三种（`matinvent_rs.blas_profile()` 可查看）。
+1. **`np.dot` 的求和顺序。** OpenBLAS 对 3 维点积的求和顺序（是否用 FMA、哪两项先加）随 NumPy 版本、CPU 和数组的步长而变：NumPy 2.1 是 FMA 链，NumPy 1.26 是普通加法，连续向量还分两个 SIMD 通道。`matinvent_rs` 第一次使用时，用与 pymatgen 相同形状和步长的数组把八个调用点各跑 64 次（分数坐标乘 LLL 逆这一步，单个原子时 NumPy 走 gemv、多个原子时走 gemm，分开测），为每个调用点选出与 NumPy 完全一致的求和顺序：三项点积有五种候选，Gram–Schmidt 更新里的两项求和有三种（`matinvent_rs.blas_profile()` 可查看）。
 2. **`np.linalg.lstsq`**（LLL 的一个分支）。按 LAPACK `dgelsd`/`dlalsd` 对 2×2 对角系统的实际步骤复现：预缩放、倒数缩放、`rcond` 截断、NaN/inf 的传播方式。
 3. **`np.linalg.inv`**（LLL 映射的逆）。不模拟：Rust 先算出所有 LLL 映射，再由 Python 包装层调用 NumPy 自己的 `np.linalg.inv`，与 pymatgen 完全同一个计算。
 4. **体积与 `max(abc)` 两个晶胞判断。** NumPy 1 计算 `Lattice.volume` 时，求和顺序取决于晶格数组的内存布局（C 序还是 Fortran 序），而 Rust 只拿到数值。所以 Rust 只在“任何求和顺序都给出同一结论”时才自己判断（有严格的舍入误差界）；否则（实际上只有退化晶胞，或距阈值几个 ulp 以内的值）交给 NumPy，用参考实现自己的表达式计算。
 
 The LLL reduction and the 27-image loop follow pymatgen 2024.10.29 / Cython operation by operation. Every remaining difference comes from a NumPy call, handled as follows:
 
-1. **`np.dot` summation order.** How OpenBLAS sums a 3-term dot product (FMA or not, which pair first) depends on the NumPy version, the CPU and the strides: NumPy 2.1 uses an FMA chain, NumPy 1.26 plain adds, with two SIMD lanes for contiguous vectors. At first use, `matinvent_rs` runs each of the seven call sites 64 times on arrays shaped and strided like pymatgen's and picks, for each, the modelled order that reproduces NumPy exactly: one of five for the 3-term dot products, one of three for the 2-term sum in the Gram–Schmidt update (see `matinvent_rs.blas_profile()`).
+1. **`np.dot` summation order.** How OpenBLAS sums a 3-term dot product (FMA or not, which pair first) depends on the NumPy version, the CPU and the strides: NumPy 2.1 uses an FMA chain, NumPy 1.26 plain adds, with two SIMD lanes for contiguous vectors. At first use, `matinvent_rs` runs each of the eight call sites 64 times on arrays shaped and strided like pymatgen's (the fractional-coordinate product is measured separately for one site, where NumPy calls gemv, and for several, where it calls gemm) and picks, for each, the modelled order that reproduces NumPy exactly: one of five for the 3-term dot products, one of three for the 2-term sum in the Gram–Schmidt update (see `matinvent_rs.blas_profile()`).
 2. **`np.linalg.lstsq`** (one branch of the LLL). Reproduced from LAPACK `dgelsd`/`dlalsd` for the 2×2 diagonal system it solves: the pre-scaling, the reciprocal scalings, the `rcond` truncation and how NaN/inf propagate.
 3. **`np.linalg.inv`** (inverse of the LLL mapping). Not emulated: Rust returns all LLL mappings, and the Python wrapper calls NumPy's own `np.linalg.inv` on them, the very computation pymatgen does.
 4. **The two cell checks, volume and `max(abc)`.** Under NumPy 1 the summation order of `Lattice.volume` depends on the memory layout of the lattice array (C or Fortran order), and Rust only sees the values. So Rust decides only when every summation order gives the same answer (a rigorous rounding-error bound); otherwise (in practice only degenerate cells, or a value within a few ulps of the threshold) NumPy decides, with the reference's own expressions.
 
-其他平台上校准照样进行。CI 的 macOS arm64 机器（NumPy 2.1.3 官方轮子）上，七个调用点都找到了完全一致的模型（`exact` 为真）。但逐位一致只在 x86-64 + OpenBLAS 上做过大规模验证，所以测试在其他平台只要求上表的容差；CI 另在 macOS 上用严格模式（`MATINVENT_RS_STRICT=1`）跑一遍，记录逐位一致是否也成立。如果某个平台的求和顺序不在模型之内，`exact` 为假。
+OpenBLAS 按 CPU 选内核，不同内核的求和顺序不同：SkylakeX 一类是 FMA 链，Haswell/Zen 一类对 gemv 和 gemm 用不同顺序，Sandybridge 及更早的是普通加法。校准逐个调用点测量，所以都能对上。`test_other_openblas_kernels` 在子进程里用 `OPENBLAS_CORETYPE` 把 OpenBLAS 切到本机 CPU 能跑的每一类内核（Prescott、Nehalem、Sandybridge、Haswell、Zen、SkylakeX），要求校准精确，且 LLL 映射、距离矩阵和判定逐位相同。
 
-Calibration runs on other platforms too. On CI's macOS arm64 runner (the official NumPy 2.1.3 wheel) it found an exactly matching model at all seven call sites (`exact` is true). Bitwise agreement has only been verified at scale on x86-64 with OpenBLAS, though, so elsewhere the tests demand only the tolerances in the table; CI additionally runs the macOS leg in strict mode (`MATINVENT_RS_STRICT=1`) and records whether bitwise agreement holds there too. Where a platform's summation order is not among the modelled ones, `exact` is false.
+macOS arm64（NumPy 2.1.3 官方轮子，Apple Accelerate）上校准同样精确。CI 的严格模式步骤（`MATINVENT_RS_STRICT=1`，仅作记录）显示：LLL 基和全部判定与参考相同，但大多数距离矩阵的末位不同。差别不在 BLAS，而在 pymatgen 编译好的 Cython 距离循环；我们推测 arm64 上的编译器把其中的乘加融合成了 FMA，本移植没有为此建模（未验证）。所以在 x86-64 + OpenBLAS 之外，测试只要求上表的容差。
+
+OpenBLAS picks its kernels by CPU, and they sum differently: an FMA chain on SkylakeX-class kernels, different orders for gemv and gemm on Haswell/Zen, plain adds on Sandybridge and older. Calibration measures each call site, so it follows all of them. `test_other_openblas_kernels` switches OpenBLAS, in a subprocess via `OPENBLAS_CORETYPE`, to every kernel family the CPU can run (Prescott, Nehalem, Sandybridge, Haswell, Zen, SkylakeX) and requires an exact calibration and bitwise-identical LLL mappings, distance matrices and verdicts.
+
+On macOS arm64 (the official NumPy 2.1.3 wheel, Apple Accelerate) calibration is exact as well. CI's strict-mode step (`MATINVENT_RS_STRICT=1`, informational only) shows identical LLL bases and identical verdicts, but last-bit differences in most distance matrices. The difference is not in the BLAS but in pymatgen's compiled Cython distance loop; our guess, not verified, is that the arm64 compiler fuses its multiply-adds into FMAs, which the port does not model. So off x86-64 with OpenBLAS the tests demand only the tolerances in the table.
 
 ## 安装 · Install
 

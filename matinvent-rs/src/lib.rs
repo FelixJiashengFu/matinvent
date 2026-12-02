@@ -145,12 +145,12 @@ mod python {
         }
     }
 
-    /// `(volume, norm, coef1, coef2, back2, rhs, frac, nep50)`: indices into
+    /// `(volume, norm, coef1, coef2, back2, rhs, frac, frac1, nep50)`: indices into
     /// `SUM3_MODELS` / `SUM2_MODELS` (as measured by the Python wrapper).
-    type ArithTuple = (usize, usize, usize, usize, usize, usize, usize, bool);
+    type ArithTuple = (usize, usize, usize, usize, usize, usize, usize, usize, bool);
 
     fn arith_from(t: Option<ArithTuple>) -> PyResult<Arith> {
-        let Some((volume, norm, coef1, coef2, back2, rhs, frac, nep50)) = t else {
+        let Some((volume, norm, coef1, coef2, back2, rhs, frac, frac1, nep50)) = t else {
             return Ok(Arith::default());
         };
         let s3 = |i: usize| -> PyResult<Sum3> {
@@ -173,6 +173,7 @@ mod python {
             back2: s2(back2)?,
             rhs: s3(rhs)?,
             frac: s3(frac)?,
+            frac1: s3(frac1)?,
             nep50,
         })
     }

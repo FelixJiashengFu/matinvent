@@ -247,8 +247,12 @@ pub struct Arith {
     pub back2: Sum2,
     /// `np.dot(a[:, 2:3].T, b[:, 0:2])`: right-hand side of the `lstsq` branch.
     pub rhs: Sum3,
-    /// `np.dot(frac_coords, lll_inverse)` in `get_lll_frac_coords` (gemm).
+    /// `np.dot(frac_coords, lll_inverse)` in `get_lll_frac_coords` for two or
+    /// more sites (gemm).
     pub frac: Sum3,
+    /// The same product for a single site: NumPy calls gemv instead of gemm,
+    /// and some OpenBLAS kernels (Haswell, Zen) sum it in a different order.
+    pub frac1: Sum3,
     /// NumPy >= 2 promotion rules (NEP 50) rather than value-based casting.
     pub nep50: bool,
 }
@@ -263,6 +267,7 @@ impl Arith {
         back2: Sum2::FmaFirst,
         rhs: Sum3::FmaChain,
         frac: Sum3::FmaChain,
+        frac1: Sum3::FmaChain,
         nep50: true,
     };
 
@@ -275,6 +280,7 @@ impl Arith {
         back2: Sum2::Plain,
         rhs: Sum3::Plain,
         frac: Sum3::Plain,
+        frac1: Sum3::Plain,
         nep50: false,
     };
 }
@@ -756,15 +762,15 @@ impl Pbc {
     /// From pymatgen's `lll_matrix` and `lll_inverse` (`np.linalg.inv` of the
     /// LLL mapping, as NumPy computed it).
     pub fn from_lll(lll: &Mat3, lll_inv: &Mat3, frac: &[Vec3], ar: &Arith) -> Self {
+        // get_lll_frac_coords: np.dot(frac, lll_inverse), gemm for n > 1 sites,
+        // gemv for a single site.
+        let order = if frac.len() == 1 { ar.frac1 } else { ar.frac };
         let cart = frac
             .iter()
             .map(|f| {
-                // get_lll_frac_coords: np.dot(frac, lll_inverse) (BLAS gemm)
                 let mut lf = [0.0; 3];
                 for (j, lfj) in lf.iter_mut().enumerate() {
-                    *lfj = ar
-                        .frac
-                        .dot(f, &[lll_inv[0][j], lll_inv[1][j], lll_inv[2][j]]);
+                    *lfj = order.dot(f, &[lll_inv[0][j], lll_inv[1][j], lll_inv[2][j]]);
                 }
                 // dot_2d_mod(fc, lat, out): o[i,j] = sum_k (fc[i,k] % 1) * lat[k,j] (Cython, no FMA)
                 let mut o = [0.0; 3];
